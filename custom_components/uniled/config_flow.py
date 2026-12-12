@@ -38,6 +38,13 @@ from homeassistant.helpers.selector import (
 from homeassistant.helpers.typing import DiscoveryInfoType
 
 from .const import (
+    ATTR_HA_COLOR_TEMP,
+    ATTR_HA_COLOR_TEMP_KELVIN,
+    ATTR_HA_MAX_COLOR_TEMP_KELVIN,
+    ATTR_HA_MIN_COLOR_TEMP_KELVIN,
+    ATTR_HA_RGBWW_COLOR,
+    ATTR_HA_SUPPORTED_COLOR_MODES,
+    ATTR_UL_CCT_COLOR,
     ATTR_UL_CHIP_TYPE,
     ATTR_UL_IP_ADDRESS,
     ATTR_UL_LIGHT_TYPE,
@@ -47,17 +54,23 @@ from .const import (
     ATTR_UL_MODEL_NAME,
     ATTR_UL_SOURCE,
     ATTR_UL_TRANSPORT,
+    COLOR_MODE_COLOR_TEMP,
+    CONF_UL_COLOR_TEMP_RANGES,
     CONF_UL_RETRY_COUNT as CONF_RETRY_COUNT,
     CONF_UL_TRANSPORT as CONF_TRANSPORT,
     CONF_UL_UPDATE_INTERVAL as CONF_UPDATE_INTERVAL,
     DOMAIN,
     UNILED_COMMAND_SETTLE_DELAY,
+    UNILED_DEFAULT_MAX_KELVIN,
+    UNILED_DEFAULT_MIN_KELVIN,
     UNILED_DEF_DEVICE_RETRYS as DEFAULT_RETRY_COUNT,
     UNILED_DEF_UPDATE_INTERVAL as DEFAULT_UPDATE_INTERVAL,
     UNILED_DISCOVERY_SCAN_TIMEOUT,
     UNILED_DISCOVERY_SIGNAL,
+    UNILED_MAX_COLOR_TEMP_KELVIN,
     UNILED_MAX_DEVICE_RETRYS as MAX_DEVICE_RETRYS,
     UNILED_MAX_UPDATE_INTERVAL as MAX_UPDATE_INTERVAL,
+    UNILED_MIN_COLOR_TEMP_KELVIN,
     UNILED_MIN_DEVICE_RETRYS as MIN_DEVICE_RETRYS,
     UNILED_MIN_UPDATE_INTERVAL as MIN_UPDATE_INTERVAL,
     UNILED_OPTIONS_ATTRIBUTES,
@@ -71,6 +84,7 @@ from .discovery import (
     async_update_entry_from_discovery,
 )
 from .lib.ble.device import UNILED_TRANSPORT_BLE, UniledBleDevice, UniledBleModel
+from .lib.channel import UniledChannel
 from .lib.discovery import UNILED_DISCOVERY_SOURCE_DHCP, UniledDiscovery
 from .lib.net.device import UNILED_TRANSPORT_NET
 from .lib.zng.cloud import MAGICHUE_DEFAULT_COUNTRY, MagicHue
@@ -235,6 +249,28 @@ class UniledOptionsFlowHandler(flow.OptionsFlowWithConfigEntry, UniledMeshHandle
 
     coordinator: UniledUpdateCoordinator
 
+    def _channel_supports_color_temp(self, channel: UniledChannel) -> bool:
+        """Return whether a channel supports a color temperature range."""
+        if (
+            channel.has(ATTR_HA_COLOR_TEMP_KELVIN)
+            or channel.has(ATTR_HA_COLOR_TEMP)
+            or channel.has(ATTR_UL_CCT_COLOR)
+            or channel.has(ATTR_HA_RGBWW_COLOR)
+        ):
+            return True
+
+        modes = channel.get(ATTR_HA_SUPPORTED_COLOR_MODES)
+        return isinstance(modes, (set, list, tuple)) and COLOR_MODE_COLOR_TEMP in modes
+
+    def _color_temp_range(self, channel: UniledChannel) -> dict[str, int]:
+        """Return the configured color temperature range for a channel."""
+        ranges = self.options.get(CONF_UL_COLOR_TEMP_RANGES)
+        if isinstance(ranges, dict):
+            channel_range = ranges.get(str(channel.number))
+            if isinstance(channel_range, dict):
+                return channel_range
+        return {}
+
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
@@ -253,6 +289,9 @@ class UniledOptionsFlowHandler(flow.OptionsFlowWithConfigEntry, UniledMeshHandle
 
         config_options = 0
         for channel in self.coordinator.device.channel_list:
+            if self._channel_supports_color_temp(channel):
+                config_options += 1
+                continue
             if not channel.features:
                 continue
             for feature in channel.features:
@@ -284,6 +323,9 @@ class UniledOptionsFlowHandler(flow.OptionsFlowWithConfigEntry, UniledMeshHandle
             else:
                 channels = {}
                 for channel in self.coordinator.device.channel_list:
+                    if self._channel_supports_color_temp(channel):
+                        channels[channel.number] = channel.name
+                        continue
                     if not channel.features:
                         continue
                     for feature in channel.features:
@@ -372,24 +414,54 @@ class UniledOptionsFlowHandler(flow.OptionsFlowWithConfigEntry, UniledMeshHandle
         """Configure a channel."""
         errors: dict[str, str] = {}
         channel = self.context.get("channel", None)
+        supports_color_temp = self._channel_supports_color_temp(channel)
+        color_temp_range = (
+            self._color_temp_range(channel) if supports_color_temp else {}
+        )
+        color_temp_min = color_temp_range.get(
+            ATTR_HA_MIN_COLOR_TEMP_KELVIN,
+            channel.get(ATTR_HA_MIN_COLOR_TEMP_KELVIN, UNILED_DEFAULT_MIN_KELVIN),
+        )
+        color_temp_max = color_temp_range.get(
+            ATTR_HA_MAX_COLOR_TEMP_KELVIN,
+            channel.get(ATTR_HA_MAX_COLOR_TEMP_KELVIN, UNILED_DEFAULT_MAX_KELVIN),
+        )
 
         if user_input is not None and not errors:
-            # _LOGGER.warn(self.options)
-            for conf_attr, conf_value in user_input.items():
-                if not self.coordinator.device.available:
-                    errors[conf_attr] = "not_available"
-                elif conf_value != channel.get(conf_attr, conf_value):
-                    if await self.coordinator.device.async_set_state(
-                        channel, conf_attr, conf_value
-                    ):
-                        # TODO: Should check feature for reload flag!
-                        # self.options[conf_attr] = conf_value
-                        pass
-                    else:
-                        errors[conf_attr] = "unknown"
-                    # Need some time between commands for devices to settle
-                    await asyncio.sleep(UNILED_COMMAND_SETTLE_DELAY)
-            # _LOGGER.warn(self.options)
+            if supports_color_temp:
+                color_temp_min = user_input.pop(
+                    ATTR_HA_MIN_COLOR_TEMP_KELVIN, color_temp_min
+                )
+                color_temp_max = user_input.pop(
+                    ATTR_HA_MAX_COLOR_TEMP_KELVIN, color_temp_max
+                )
+                if color_temp_min >= color_temp_max:
+                    errors[ATTR_HA_MAX_COLOR_TEMP_KELVIN] = "invalid_temp_range"
+                else:
+                    ranges = dict(self.options.get(CONF_UL_COLOR_TEMP_RANGES, {}))
+                    ranges[str(channel.number)] = {
+                        ATTR_HA_MIN_COLOR_TEMP_KELVIN: color_temp_min,
+                        ATTR_HA_MAX_COLOR_TEMP_KELVIN: color_temp_max,
+                    }
+                    self.options[CONF_UL_COLOR_TEMP_RANGES] = ranges
+
+            if not errors:
+                # _LOGGER.warn(self.options)
+                for conf_attr, conf_value in user_input.items():
+                    if not self.coordinator.device.available:
+                        errors[conf_attr] = "not_available"
+                    elif conf_value != channel.get(conf_attr, conf_value):
+                        if await self.coordinator.device.async_set_state(
+                            channel, conf_attr, conf_value
+                        ):
+                            # TODO: Should check feature for reload flag!
+                            # self.options[conf_attr] = conf_value
+                            pass
+                        else:
+                            errors[conf_attr] = "unknown"
+                        # Need some time between commands for devices to settle
+                        await asyncio.sleep(UNILED_COMMAND_SETTLE_DELAY)
+                # _LOGGER.warn(self.options)
 
         if user_input is None or errors:
             schema = None
@@ -435,6 +507,32 @@ class UniledOptionsFlowHandler(flow.OptionsFlowWithConfigEntry, UniledMeshHandle
                     elif option and schema:
                         schema = schema.extend(option)
                     break
+
+            if supports_color_temp:
+                option = {
+                    vol.Required(
+                        ATTR_HA_MIN_COLOR_TEMP_KELVIN, default=color_temp_min
+                    ): vol.All(
+                        vol.Coerce(int),
+                        vol.Range(
+                            min=UNILED_MIN_COLOR_TEMP_KELVIN,
+                            max=UNILED_MAX_COLOR_TEMP_KELVIN - 1,
+                        ),
+                    ),
+                    vol.Required(
+                        ATTR_HA_MAX_COLOR_TEMP_KELVIN, default=color_temp_max
+                    ): vol.All(
+                        vol.Coerce(int),
+                        vol.Range(
+                            min=UNILED_MIN_COLOR_TEMP_KELVIN + 1,
+                            max=UNILED_MAX_COLOR_TEMP_KELVIN,
+                        ),
+                    ),
+                }
+                if schema is None:
+                    schema = vol.Schema(option)
+                else:
+                    schema = schema.extend(option)
 
             if schema is not None:
                 return self.async_show_form(
