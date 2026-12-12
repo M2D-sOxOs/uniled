@@ -171,6 +171,7 @@
       "not_available": "Device is not available/connected."
     },
     "error": {
+      "invalid_temp_range": "Minimum color temperature must be lower than maximum color temperature.",
       "mesh_devices": "Failed to fetch mesh devices from the cloud (check logs).",
       "mesh_fetch": "Failed to fetch mesh details from the cloud (check logs).",
       "mesh_login": "Failed to login to mesh cloud (check logs).",
@@ -210,7 +211,9 @@
           "onoff_speed": "Light on/off effect speed",
           "onoff_pixels": "Light on/off effect, pixels count",
           "coexistence": "Coexistence of colored and white LED's",
-          "on_power": "Power on state"
+          "on_power": "Power on state",
+          "min_color_temp_kelvin": "Minimum color temperature (K)",
+          "max_color_temp_kelvin": "Maximum color temperature (K)"
         },
         "data_description": {
           "chip_order": "The order of the {chip_type} LED's connected to the device.",
@@ -218,7 +221,9 @@
           "onoff_speed": "The speed of the effect when the light is turned on or off.",
           "onoff_pixels": "The number of pixels used by the effect when the light is turned on or off.",
           "coexistence": "In static modes only, determines if both colored and white LED's coexist or if they are controlled independently.",
-          "on_power": "Determines the state of the light when power is applied/restored to the device."
+          "on_power": "Determines the state of the light when power is applied/restored to the device.",
+          "min_color_temp_kelvin": "The warmest color temperature supported by the device, in Kelvin.",
+          "max_color_temp_kelvin": "The coolest color temperature supported by the device, in Kelvin."
         }
       },
       "tune_comms": {

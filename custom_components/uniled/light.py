@@ -69,10 +69,9 @@ from .lib.const import (
     ATTR_UL_LIGHT_MODE,
     ATTR_UL_RGB2_COLOR,
     ATTR_UL_SENSITIVITY,
+    CONF_UL_COLOR_TEMP_RANGES,
     UNILED_DEFAULT_MAX_KELVIN,
-    UNILED_DEFAULT_MAX_MIREDS,
     UNILED_DEFAULT_MIN_KELVIN,
-    UNILED_DEFAULT_MIN_MIREDS,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -245,12 +244,25 @@ class UniledLightEntity(
     @property
     def max_mireds(self) -> int:
         """Return the warmest color_temp that this light supports."""
-        return self.channel.get(ATTR_HA_MAX_MIREDS, UNILED_DEFAULT_MAX_MIREDS)
+        if self.channel.has(ATTR_HA_MAX_MIREDS):
+            return self.channel.get(ATTR_HA_MAX_MIREDS)
+        return color_temperature_kelvin_to_mired(self.min_color_temp_kelvin)
 
     @property
     def min_mireds(self) -> int:
         """Return the coldest color_temp that this light supports."""
-        return self.channel.get(ATTR_HA_MIN_MIREDS, UNILED_DEFAULT_MIN_MIREDS)
+        if self.channel.has(ATTR_HA_MIN_MIREDS):
+            return self.channel.get(ATTR_HA_MIN_MIREDS)
+        return color_temperature_kelvin_to_mired(self.max_color_temp_kelvin)
+
+    def _configured_color_temp_range(self) -> dict[str, int]:
+        """Return the configured color temperature range for this channel."""
+        ranges = self.coordinator.entry.options.get(CONF_UL_COLOR_TEMP_RANGES)
+        if isinstance(ranges, dict):
+            channel_range = ranges.get(str(self.channel.number))
+            if isinstance(channel_range, dict):
+                return channel_range
+        return {}
 
     @property
     def color_temp_kelvin(self) -> int | None:
@@ -276,6 +288,12 @@ class UniledLightEntity(
     @property
     def max_color_temp_kelvin(self) -> int:
         """Max Color Temp in Kelvin."""
+        if (
+            value := self._configured_color_temp_range().get(
+                ATTR_HA_MAX_COLOR_TEMP_KELVIN
+            )
+        ) is not None:
+            return int(value)
         if self.channel.has(ATTR_HA_MAX_COLOR_TEMP_KELVIN):
             return self.channel.get(
                 ATTR_HA_MAX_COLOR_TEMP_KELVIN, UNILED_DEFAULT_MAX_KELVIN
@@ -289,6 +307,12 @@ class UniledLightEntity(
     @property
     def min_color_temp_kelvin(self) -> int:
         """Max Color Temp in Kelvin."""
+        if (
+            value := self._configured_color_temp_range().get(
+                ATTR_HA_MIN_COLOR_TEMP_KELVIN
+            )
+        ) is not None:
+            return int(value)
         if self.channel.has(ATTR_HA_MIN_COLOR_TEMP_KELVIN):
             return self.channel.get(
                 ATTR_HA_MIN_COLOR_TEMP_KELVIN, UNILED_DEFAULT_MIN_KELVIN
