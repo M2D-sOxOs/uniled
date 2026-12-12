@@ -271,6 +271,26 @@ class UniledOptionsFlowHandler(flow.OptionsFlowWithConfigEntry, UniledMeshHandle
                 return channel_range
         return {}
 
+    def _configurable_channels(self) -> dict[int, str]:
+        """Return channels with device configuration features."""
+        return {
+            channel.number: channel.name
+            for channel in self.coordinator.device.channel_list
+            if channel.features
+            and any(
+                feature.attr in UNILED_OPTIONS_ATTRIBUTES
+                for feature in channel.features
+            )
+        }
+
+    def _color_temp_channels(self) -> dict[int, str]:
+        """Return channels that support a color temperature range."""
+        return {
+            channel.number: channel.name
+            for channel in self.coordinator.device.channel_list
+            if self._channel_supports_color_temp(channel)
+        }
+
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
@@ -287,18 +307,7 @@ class UniledOptionsFlowHandler(flow.OptionsFlowWithConfigEntry, UniledMeshHandle
             self._mesh_set_context()
             return await self.async_step_mesh_menu()
 
-        config_options = 0
-        for channel in self.coordinator.device.channel_list:
-            if self._channel_supports_color_temp(channel):
-                config_options += 1
-                continue
-            if not channel.features:
-                continue
-            for feature in channel.features:
-                if feature.attr in UNILED_OPTIONS_ATTRIBUTES:
-                    config_options += 1
-
-        if config_options:
+        if self._configurable_channels() or self._color_temp_channels():
             return await self.async_step_conf_menu()
         return await self.async_step_tune_comms()
 
@@ -308,9 +317,15 @@ class UniledOptionsFlowHandler(flow.OptionsFlowWithConfigEntry, UniledMeshHandle
         """Handle the main configuration menu."""
         if not self.coordinator.device.available:
             return self.async_abort(reason="not_available")
+        menu_options: list[str] = []
+        if self._configurable_channels():
+            menu_options.append("channels")
+        if self._color_temp_channels():
+            menu_options.append("color_temp")
+        menu_options.append("tune_comms")
         return self.async_show_menu(
             step_id="conf_menu",
-            menu_options=["channels", "tune_comms"],
+            menu_options=menu_options,
         )
 
     async def async_step_channels(
@@ -321,17 +336,7 @@ class UniledOptionsFlowHandler(flow.OptionsFlowWithConfigEntry, UniledMeshHandle
             if user_input is not None:
                 channel_id = int(user_input.get("channel", 0))
             else:
-                channels = {}
-                for channel in self.coordinator.device.channel_list:
-                    if self._channel_supports_color_temp(channel):
-                        channels[channel.number] = channel.name
-                        continue
-                    if not channel.features:
-                        continue
-                    for feature in channel.features:
-                        if feature.attr in UNILED_OPTIONS_ATTRIBUTES:
-                            channels[channel.number] = channel.name
-                            break
+                channels = self._configurable_channels()
 
                 if len(channels) > 1:
                     data_schema = vol.Schema(
@@ -358,6 +363,101 @@ class UniledOptionsFlowHandler(flow.OptionsFlowWithConfigEntry, UniledMeshHandle
         if channel.has(ATTR_UL_LIGHT_TYPE) or channel.has(ATTR_UL_CHIP_TYPE):
             return await self.async_step_conf_type()
         return await self.async_step_conf_channel()
+
+    async def async_step_color_temp(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Choose a channel to configure its color temperature range."""
+        channels = self._color_temp_channels()
+        if not channels:
+            return self.async_abort(reason="no_configurable")
+
+        if len(channels) > 1:
+            if user_input is not None:
+                channel_id = int(user_input.get("channel", 0))
+            else:
+                return self.async_show_form(
+                    step_id="color_temp",
+                    data_schema=vol.Schema(
+                        {
+                            vol.Required("channel"): vol.In(channels),
+                        }
+                    ),
+                )
+        else:
+            channel_id = next(iter(channels))
+
+        if (channel := self.coordinator.device.channel(channel_id)) is None:
+            return self.async_abort(reason="no_configurable")
+        self.context["channel"] = channel
+        return await self.async_step_conf_color_temp()
+
+    async def async_step_conf_color_temp(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Configure a channel's color temperature range."""
+        errors: dict[str, str] = {}
+        channel = self.context.get("channel", None)
+        if channel is None:
+            return self.async_abort(reason="no_configurable")
+
+        color_temp_range = self._color_temp_range(channel)
+        color_temp_min = color_temp_range.get(
+            ATTR_HA_MIN_COLOR_TEMP_KELVIN,
+            channel.get(ATTR_HA_MIN_COLOR_TEMP_KELVIN, UNILED_DEFAULT_MIN_KELVIN),
+        )
+        color_temp_max = color_temp_range.get(
+            ATTR_HA_MAX_COLOR_TEMP_KELVIN,
+            channel.get(ATTR_HA_MAX_COLOR_TEMP_KELVIN, UNILED_DEFAULT_MAX_KELVIN),
+        )
+
+        if user_input is not None:
+            color_temp_min = user_input.get(
+                ATTR_HA_MIN_COLOR_TEMP_KELVIN, color_temp_min
+            )
+            color_temp_max = user_input.get(
+                ATTR_HA_MAX_COLOR_TEMP_KELVIN, color_temp_max
+            )
+            if color_temp_min >= color_temp_max:
+                errors[ATTR_HA_MAX_COLOR_TEMP_KELVIN] = "invalid_temp_range"
+            else:
+                ranges = dict(self.options.get(CONF_UL_COLOR_TEMP_RANGES, {}))
+                ranges[str(channel.number)] = {
+                    ATTR_HA_MIN_COLOR_TEMP_KELVIN: color_temp_min,
+                    ATTR_HA_MAX_COLOR_TEMP_KELVIN: color_temp_max,
+                }
+                self.options[CONF_UL_COLOR_TEMP_RANGES] = ranges
+                return self.async_create_entry(title="", data=self.options)
+
+        return self.async_show_form(
+            step_id="conf_color_temp",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(
+                        ATTR_HA_MIN_COLOR_TEMP_KELVIN, default=color_temp_min
+                    ): vol.All(
+                        vol.Coerce(int),
+                        vol.Range(
+                            min=UNILED_MIN_COLOR_TEMP_KELVIN,
+                            max=UNILED_MAX_COLOR_TEMP_KELVIN - 1,
+                        ),
+                    ),
+                    vol.Required(
+                        ATTR_HA_MAX_COLOR_TEMP_KELVIN, default=color_temp_max
+                    ): vol.All(
+                        vol.Coerce(int),
+                        vol.Range(
+                            min=UNILED_MIN_COLOR_TEMP_KELVIN + 1,
+                            max=UNILED_MAX_COLOR_TEMP_KELVIN,
+                        ),
+                    ),
+                }
+            ),
+            description_placeholders={
+                "channel_name": channel.name,
+            },
+            errors=errors,
+        )
 
     async def async_step_conf_type(
         self, user_input: dict[str, Any] | None = None
@@ -414,54 +514,24 @@ class UniledOptionsFlowHandler(flow.OptionsFlowWithConfigEntry, UniledMeshHandle
         """Configure a channel."""
         errors: dict[str, str] = {}
         channel = self.context.get("channel", None)
-        supports_color_temp = self._channel_supports_color_temp(channel)
-        color_temp_range = (
-            self._color_temp_range(channel) if supports_color_temp else {}
-        )
-        color_temp_min = color_temp_range.get(
-            ATTR_HA_MIN_COLOR_TEMP_KELVIN,
-            channel.get(ATTR_HA_MIN_COLOR_TEMP_KELVIN, UNILED_DEFAULT_MIN_KELVIN),
-        )
-        color_temp_max = color_temp_range.get(
-            ATTR_HA_MAX_COLOR_TEMP_KELVIN,
-            channel.get(ATTR_HA_MAX_COLOR_TEMP_KELVIN, UNILED_DEFAULT_MAX_KELVIN),
-        )
 
         if user_input is not None and not errors:
-            if supports_color_temp:
-                color_temp_min = user_input.pop(
-                    ATTR_HA_MIN_COLOR_TEMP_KELVIN, color_temp_min
-                )
-                color_temp_max = user_input.pop(
-                    ATTR_HA_MAX_COLOR_TEMP_KELVIN, color_temp_max
-                )
-                if color_temp_min >= color_temp_max:
-                    errors[ATTR_HA_MAX_COLOR_TEMP_KELVIN] = "invalid_temp_range"
-                else:
-                    ranges = dict(self.options.get(CONF_UL_COLOR_TEMP_RANGES, {}))
-                    ranges[str(channel.number)] = {
-                        ATTR_HA_MIN_COLOR_TEMP_KELVIN: color_temp_min,
-                        ATTR_HA_MAX_COLOR_TEMP_KELVIN: color_temp_max,
-                    }
-                    self.options[CONF_UL_COLOR_TEMP_RANGES] = ranges
-
-            if not errors:
-                # _LOGGER.warn(self.options)
-                for conf_attr, conf_value in user_input.items():
-                    if not self.coordinator.device.available:
-                        errors[conf_attr] = "not_available"
-                    elif conf_value != channel.get(conf_attr, conf_value):
-                        if await self.coordinator.device.async_set_state(
-                            channel, conf_attr, conf_value
-                        ):
-                            # TODO: Should check feature for reload flag!
-                            # self.options[conf_attr] = conf_value
-                            pass
-                        else:
-                            errors[conf_attr] = "unknown"
-                        # Need some time between commands for devices to settle
-                        await asyncio.sleep(UNILED_COMMAND_SETTLE_DELAY)
-                # _LOGGER.warn(self.options)
+            # _LOGGER.warn(self.options)
+            for conf_attr, conf_value in user_input.items():
+                if not self.coordinator.device.available:
+                    errors[conf_attr] = "not_available"
+                elif conf_value != channel.get(conf_attr, conf_value):
+                    if await self.coordinator.device.async_set_state(
+                        channel, conf_attr, conf_value
+                    ):
+                        # TODO: Should check feature for reload flag!
+                        # self.options[conf_attr] = conf_value
+                        pass
+                    else:
+                        errors[conf_attr] = "unknown"
+                    # Need some time between commands for devices to settle
+                    await asyncio.sleep(UNILED_COMMAND_SETTLE_DELAY)
+            # _LOGGER.warn(self.options)
 
         if user_input is None or errors:
             schema = None
@@ -507,32 +577,6 @@ class UniledOptionsFlowHandler(flow.OptionsFlowWithConfigEntry, UniledMeshHandle
                     elif option and schema:
                         schema = schema.extend(option)
                     break
-
-            if supports_color_temp:
-                option = {
-                    vol.Required(
-                        ATTR_HA_MIN_COLOR_TEMP_KELVIN, default=color_temp_min
-                    ): vol.All(
-                        vol.Coerce(int),
-                        vol.Range(
-                            min=UNILED_MIN_COLOR_TEMP_KELVIN,
-                            max=UNILED_MAX_COLOR_TEMP_KELVIN - 1,
-                        ),
-                    ),
-                    vol.Required(
-                        ATTR_HA_MAX_COLOR_TEMP_KELVIN, default=color_temp_max
-                    ): vol.All(
-                        vol.Coerce(int),
-                        vol.Range(
-                            min=UNILED_MIN_COLOR_TEMP_KELVIN + 1,
-                            max=UNILED_MAX_COLOR_TEMP_KELVIN,
-                        ),
-                    ),
-                }
-                if schema is None:
-                    schema = vol.Schema(option)
-                else:
-                    schema = schema.extend(option)
 
             if schema is not None:
                 return self.async_show_form(
